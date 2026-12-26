@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Pembaca PDF</title>
+<style>
+  :root { --bg: #F4F2F8; --bar: #FFFFFF; --barText: #231A38; --line: #DED8EB; --btn: #EAE3F8; --accent: #5B37A6; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  body.night { --bg: #130E20; --bar: #1E1730; --barText: #ECE8F6; --line: #342A4E; --btn: #32254F; --accent: #B39AF0; }
+  .bar { position: fixed; left: 0; right: 0; z-index: 5; background: var(--bar); color: var(--barText);
+         display: flex; align-items: center; gap: 6px; padding: 8px 10px; transition: transform .2s; }
+  #top { top: 0; border-bottom: 1px solid var(--line); } #bottom { border-top: 1px solid var(--line); } #bottom { bottom: 0; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  body.hide #top { transform: translateY(-100%); } body.hide #bottom { transform: translateY(100%); }
+  .bar button { background: var(--btn); cursor: pointer; color: inherit; border: 0; border-radius: 8px; min-width: 36px; height: 36px; padding: 0 10px; flex: none; font-size: 15px; font-weight: 600; }
+  .bar button:active { opacity: .7; }
+  .bar button:disabled { opacity: .4; cursor: default; }
+  #title { flex: 1; min-width: 0; font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #slider { flex: 1; min-width: 40px; accent-color: var(--accent); width: 0; }
+  #pos { font-size: 13px; min-width: 52px; text-align: center; font-variant-numeric: tabular-nums; }
+  #stage { position: absolute; inset: 0; overflow: auto; padding: 56px 0 64px; text-align: center; }
+  body.hide #stage { padding: 0; }
+  #stage.zoomed { text-align: left; }
+  canvas { background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.25); vertical-align: top; }
+  body.night canvas { filter: invert(1) hue-rotate(180deg); }
+  #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; color: #555; font-size: 15px; pointer-events: none; }
+  body.night #msg { color: #bbb; }
+  /* layar kecil: slider dapat baris sendiri */
+  @media (max-width: 480px) {
+    #bottom { flex-wrap: wrap; justify-content: space-between; }
+    #slider { order: -1; flex-basis: 100%; }
+    #stage { padding-bottom: 100px; }
+  }
+  body.thumb .bar, body.thumb #stage { display: none; }
+</style>
+</head>
+<body>
+<div id="top" class="bar">
+  <button id="back">Kembali</button>
+  <div id="title"></div>
+  <button id="night">Malam</button>
+</div>
+<div id="stage"><canvas id="c"></canvas></div>
+<div id="msg">Memuat PDF...</div>
+<div id="bottom" class="bar">
+  <button id="prev">&lsaquo;</button>
+  <input id="slider" type="range" min="1" max="1" value="1">
+  <span id="pos">-</span>
+  <button id="next">&rsaquo;</button>
+  <button id="zout">A-</button>
+  <button id="zin">A+</button>
+</div>
+
+<script type="module">
+import * as pdfjsLib from '/pdfjs/legacy/build/pdf.min.mjs';
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/legacy/build/pdf.worker.min.mjs';
+
+const q = new URLSearchParams(location.search);
+const id = q.get('id'), token = q.get('t'), file = q.get('file');
+const mode = q.get('mode') === 'thumb' ? 'thumb' : 'read';
+const $ = (x) => document.getElementById(x);
+const canvas = $('c'), ctx = canvas.getContext('2d'), stage = $('stage'), msg = $('msg');
+
+function notify(m) {
+  if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage(JSON.stringify(m));
+  else parent.postMessage(m, '*');
+}
+const call = (path, method, body, extra = {}) =>
+  fetch(`/books/${id}${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+    ...extra,
+  });
+
+let pdf, pageNum = 1, zoom = 1, renderTask = null, renderId = 0, saveTimer = null;
+const ZOOMS = [1, 1.25, 1.5, 2, 3];
+document.body.classList.add(mode);
+$('title').textContent = q.get('title') || '';
+
+// ikut tema aplikasi, kecuali pembaca pernah diatur sendiri
+let night = q.get('theme') === 'gelap';
+try { const saved = localStorage.getItem('night'); if (saved !== null) night = saved === '1'; } catch {}
+if (night) document.body.classList.add('night');
+
+function showMsg(text) { msg.textContent = text; msg.style.display = text ? 'flex' : 'none'; }
+
+async function render() {
+  const my = ++renderId;
+  if (renderTask) { renderTask.cancel(); try { await renderTask.promise; } catch {} renderTask = null; }
+  if (my !== renderId) return;
+  const page = await pdf.getPage(pageNum);
+  if (my !== renderId) return;
+
+  const base = page.getViewport({ scale: 1 });
+  const scale = (stage.clientWidth / base.width) * zoom;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const vp = page.getViewport({ scale: scale * dpr });
+  canvas.width = Math.floor(vp.width);
+  canvas.height = Math.floor(vp.height);
+  canvas.style.width = `${vp.width / dpr}px`;
+  canvas.style.height = `${vp.height / dpr}px`;
+  stage.classList.toggle('zoomed', zoom > 1);
+  renderTask = page.render({ canvasContext: ctx, viewport: vp });
+  try { await renderTask.promise; showMsg(''); }
+  catch (e) { if (e?.name !== 'RenderingCancelledException') showMsg('Gagal menampilkan halaman ini.'); }
+}
+
+function updateUi() {
+  $('pos').textContent = `${pageNum} / ${pdf.numPages}`;
+  $('slider').value = pageNum;
+  $('prev').disabled = pageNum <= 1;
+  $('next').disabled = pageNum >= pdf.numPages;
+}
+
+function go(n) {
+  n = Math.min(Math.max(1, n), pdf.numPages);
+  if (n === pageNum) return;
+  pageNum = n;
+  updateUi();
+  stage.scrollTo(0, 0);
+  render();
+  scheduleSave();
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 600);
+}
+function save(extra = {}) {
+  clearTimeout(saveTimer);
+  return call('/progress', 'PATCH', { halaman: pageNum, total: pdf.numPages }, extra).catch(() => {});
+}
+
+async function makeCover() {
+  const page = await pdf.getPage(1);
+  const base = page.getViewport({ scale: 1 });
+  const vp = page.getViewport({ scale: 400 / base.width });
+  const c = document.createElement('canvas');
+  c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+  const cx = c.getContext('2d');
+  cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
+  await page.render({ canvasContext: cx, viewport: vp }).promise;
+  const res = await call('/sampul', 'PUT', { gambar: c.toDataURL('image/jpeg', 0.8) });
+  if (!res.ok) throw new Error('Gagal menyimpan sampul.');
+  await call('/progress', 'PATCH', { total: pdf.numPages }); // hanya jumlah halaman
+}
+
+async function start() {
+  try {
+    pdf = await pdfjsLib.getDocument({
+      url: `/files/${encodeURIComponent(file)}?t=${encodeURIComponent(token)}`,
+      cMapUrl: '/pdfjs/cmaps/', cMapPacked: true,
+      standardFontDataUrl: '/pdfjs/standard_fonts/',
+      wasmUrl: '/pdfjs/wasm/', iccUrl: '/pdfjs/iccs/',
+      disableAutoFetch: true, // PDF besar: ambil per bagian saja
+    }).promise;
+  } catch (e) {
+    const text = e?.name === 'PasswordException' ? 'PDF ini dikunci dengan password, belum didukung.' : 'PDF tidak bisa dibuka.';
+    showMsg(text);
+    if (mode === 'thumb') notify({ type: 'thumb-error', message: text });
+    return;
+  }
+
+  if (mode === 'thumb') {
+    try { await makeCover(); notify({ type: 'thumb-done' }); }
+    catch (e) { notify({ type: 'thumb-error', message: String(e?.message || e) }); }
+    return;
+  }
+
+  pageNum = Math.min(Math.max(1, parseInt(q.get('page'), 10) || 1), pdf.numPages);
+  $('slider').max = pdf.numPages;
+  updateUi();
+  await render();
+  save(); // tandai sebagai "sedang dibaca" dan catat waktu buka
+}
+
+// kontrol
+$('prev').onclick = () => go(pageNum - 1);
+$('next').onclick = () => go(pageNum + 1);
+$('slider').oninput = (e) => { $('pos').textContent = `${e.target.value} / ${pdf?.numPages}`; };
+$('slider').onchange = (e) => go(parseInt(e.target.value, 10));
+$('zin').onclick = () => { zoom = ZOOMS[Math.min(ZOOMS.indexOf(zoom) + 1, ZOOMS.length - 1)]; render(); };
+$('zout').onclick = () => { zoom = ZOOMS[Math.max(ZOOMS.indexOf(zoom) - 1, 0)]; render(); };
+$('night').onclick = () => {
+  const on = document.body.classList.toggle('night');
+  $('night').textContent = on ? 'Terang' : 'Malam';
+  try { localStorage.setItem('night', on ? '1' : '0'); } catch {}
+};
+$('night').textContent = document.body.classList.contains('night') ? 'Terang' : 'Malam';
+$('back').onclick = async () => { if (pdf) await save(); notify({ type: 'close' }); };
+
+// ketuk sisi kiri/kanan = halaman sebelum/sesudah, ketuk tengah = tampil/sembunyi menu
+let sx = 0, sy = 0, moved = false;
+stage.addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; moved = false; }, { passive: true });
+stage.addEventListener('touchend', (e) => {
+  const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
+  if (zoom === 1 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+    moved = true;
+    go(pageNum + (dx < 0 ? 1 : -1));
+  }
+}, { passive: true });
+stage.addEventListener('click', (e) => {
+  if (moved || !pdf) { moved = false; return; }
+  const x = e.clientX / window.innerWidth;
+  if (x < 0.28) go(pageNum - 1);
+  else if (x > 0.72) go(pageNum + 1);
+  else document.body.classList.toggle('hide');
+});
+addEventListener('keydown', (e) => {
+  if (!pdf) return;
+  if (['ArrowRight', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); go(pageNum + 1); }
+  if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); go(pageNum - 1); }
+});
+let resizeTimer;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => pdf && mode === 'read' && render(), 200); });
+addEventListener('pagehide', () => { if (pdf && mode === 'read') save({ keepalive: true }); });
+
+start();
+</script>
+</body>
+</html>
