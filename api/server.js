@@ -5,6 +5,10 @@ const crypto = require('crypto');
 const mysql = require('mysql2/promise');
 const multer = require('multer');
 
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const DB_NAME = process.env.DB_NAME || 'koleksi_buku';
+const useSsl = process.env.DB_SSL === 'true' || config.port === 4000;
+
 // Setting database (default Laragon/XAMPP: user root, password kosong)
 const config = {
   host: process.env.DB_HOST || '127.0.0.1',
@@ -12,13 +16,31 @@ const config = {
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || '',
 };
-const db = mysql.createPool({ ...config, database: 'koleksi_buku' });
+//const db = mysql.createPool({ ...config, database: 'koleksi_buku' });
+const db = mysql.createPool({
+  ...config,
+  database: DB_NAME,
+  ...(useSsl ? { ssl: { minVersion: 'TLSv1.2', rejectUnauthorized: true } } : {}),
+  waitForConnections: true,
+  connectionLimit: IS_VERCEL ? 2 : 10,
+});
 
 const STATUS = ['mau', 'sedang', 'selesai'];
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
-const FILES_DIR = path.join(__dirname, 'files'); // file PDF
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-fs.mkdirSync(FILES_DIR, { recursive: true });
+// const UPLOAD_DIR = path.join(__dirname, 'uploads');
+// const FILES_DIR = path.join(__dirname, 'files'); // file PDF
+// fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// fs.mkdirSync(FILES_DIR, { recursive: true });
+const BASE_DIR = IS_VERCEL ? '/tmp' : __dirname;
+const UPLOAD_DIR = path.join(BASE_DIR, 'uploads');
+const FILES_DIR = path.join(BASE_DIR, 'files');
+
+for (const dir of [UPLOAD_DIR, FILES_DIR]) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    if (!IS_VERCEL) throw err;
+  }
+}
 
 // Buat database, tabel, dan data contoh otomatis (aman dijalankan berulang)
 async function setupDatabase() {
@@ -341,11 +363,23 @@ app.use((err, req, res, next) => {
   res.status(500).json({ message: 'Server error. Cek terminal API dan pastikan MySQL menyala.' });
 });
 
+// const PORT = process.env.PORT || 3000;
+// setupDatabase()
+//   .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`API jalan di http://localhost:${PORT}`)))
+//   .catch((err) => {
+//     console.error('Gagal konek ke MySQL. Pastikan MySQL sudah menyala (Laragon / XAMPP).');
+//     console.error(err.message);
+//     process.exit(1);
+//   });
 const PORT = process.env.PORT || 3000;
-setupDatabase()
-  .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`API jalan di http://localhost:${PORT}`)))
-  .catch((err) => {
-    console.error('Gagal konek ke MySQL. Pastikan MySQL sudah menyala (Laragon / XAMPP).');
-    console.error(err.message);
-    process.exit(1);
-  });
+if (!IS_VERCEL) {
+  const initDb = process.env.SKIP_DB_SETUP === 'true' ? Promise.resolve() : setupDatabase();
+  initDb
+    .then(() => app.listen(PORT, '0.0.0.0', () => console.log(`API jalan di http://localhost:${PORT}`)))
+    .catch((err) => {
+      console.error('Gagal konek ke MySQL / setupDatabase:', err.message);
+      process.exit(1);
+    });
+}
+
+module.exports = app;
